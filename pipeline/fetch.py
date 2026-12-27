@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -37,6 +38,8 @@ USER_AGENT = "open-app-catalog/0.1 (+https://github.com/PatchworkMD/open-app-cat
 # Media is served from R2 by the Worker, not shipped with the deploy; the local
 # copy under site/assets stays for offline development.
 R2_BUCKET = os.environ.get("CATALOG_R2_BUCKET", "open-app-catalog-assets")
+R2_UPLOAD_ATTEMPTS = 3
+R2_UPLOAD_STDERR_LIMIT = 240
 NEW_ASSETS: list[str] = []
 
 # genre id -> (label, rough monthly-ARPU-per-rank-1 estimate in USD, used only
@@ -281,7 +284,57 @@ def build() -> dict:
     return {"apps": apps, "screens": screens, "flows": [], "elements": [], "coverage": coverage}
 
 
-def upload_new_assets(data: dict, previous: dict | None = None) -> None:
+_SECRET_SUBSTITUTIONS = (
+    (
+        re.compile(r"(?i)([\"']?(?:authorization|proxy-authorization)[\"']?\s*[:=]\s*[\"']?)[^\r\n\"']+"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)([\"']?(?:set-)?cookie[\"']?\s*[:=]\s*[\"']?)[^\r\n\"']+"),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)([\"']?[a-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|account[_-]?id|credential)[a-z0-9_-]*[\"']?\s*[:=]\s*[\"']?)"
+            r"(?:(?:bearer|basic)\s+)?[^\s,;\"'}\]]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(?i)\b(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|cf[-_][A-Za-z0-9_-]{20,})\b"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"\b[A-Za-z0-9_-]{32,}\b"), "[REDACTED]"),
+)
+
+
+def sanitize_upload_stderr(stderr: object, limit: int = R2_UPLOAD_STDERR_LIMIT) -> str:
+    """Strip likely credentials from upload output and keep a bounded excerpt."""
+    text = stderr if isinstance(stderr, str) else ""
+    for pattern, replacement in _SECRET_SUBSTITUTIONS:
+        text = pattern.sub(replacement, text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return "(no stderr)"
+    if len(text) > limit:
+        text = text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
+def wrangler_command() -> list[str]:
+    local = ROOT / "node_modules" / ".bin" / "wrangler"
+    return [str(local)] if local.is_file() else ["npx", "wrangler"]
+
+
+def upload_new_assets(
+    data: dict,
+    previous: dict | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> None:
     if os.environ.get("CATALOG_R2_UPLOAD") != "1":
         return
     names = {Path(item["path"]).name for item in data["screens"]}
@@ -293,14 +346,25 @@ def upload_new_assets(data: dict, previous: dict | None = None) -> None:
     existing = {Path(item['path']).name for item in published.get('screens', []) if item.get('path')}
     existing.update(Path(app['iconPath']).name for app in published.get('apps', []) if app.get('iconPath'))
     names = sorted(names - existing)
+    command = wrangler_command()
+    wait = sleep if sleep is not None else time.sleep
+
     def upload(name: str) -> None:
-        result = subprocess.run(
-            ["npx", "wrangler", "r2", "object", "put",
-             f"{R2_BUCKET}/assets/{name}", "--file", str(ASSETS_DIR / name), "--remote"],
-            capture_output=True, text=True, cwd=ROOT,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"asset upload failed for {name}")
+        for attempt in range(R2_UPLOAD_ATTEMPTS):
+            result = subprocess.run(
+                [*command, "r2", "object", "put",
+                 f"{R2_BUCKET}/assets/{name}", "--file", str(ASSETS_DIR / name), "--remote"],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            if result.returncode == 0:
+                return
+            if attempt == R2_UPLOAD_ATTEMPTS - 1:
+                stderr = sanitize_upload_stderr(getattr(result, "stderr", ""))
+                raise RuntimeError(
+                    f"asset upload failed for {name} after {R2_UPLOAD_ATTEMPTS} attempts "
+                    f"(returncode={result.returncode}): {stderr}"
+                )
+            wait(2 ** attempt)
 
     print(f"uploading {len(names)} assets to r2://{R2_BUCKET}")
     with ThreadPoolExecutor(max_workers=8) as pool:
