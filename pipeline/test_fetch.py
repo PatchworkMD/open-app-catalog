@@ -39,7 +39,7 @@ class BuildTest(unittest.TestCase):
 
         def put_object(command, **kwargs):
             path = Path(command[command.index("--file") + 1])
-            key = command[5].split("/", 1)[1]
+            key = command[command.index("put") + 1].split("/", 1)[1]
             objects[key] = path.read_bytes()
             return subprocess.CompletedProcess(command, 0)
 
@@ -319,7 +319,7 @@ class BuildTest(unittest.TestCase):
             calls = []
 
             def run(command, **kwargs):
-                calls.append(command[5])
+                calls.append(command[command.index("put") + 1])
                 return type("Result", (), {"returncode": 0})()
 
             with patch.object(fetch, "ASSETS_DIR", root), \
@@ -328,6 +328,119 @@ class BuildTest(unittest.TestCase):
                 fetch.upload_new_assets(data)
             self.assertEqual(set(calls), {"open-app-catalog-assets/assets/icon.jpg",
                                           "open-app-catalog-assets/assets/screen.jpg"})
+
+    def test_upload_retries_transient_failure_and_succeeds_on_second_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "screen.png").write_bytes(b"asset")
+            data = {"apps": [], "screens": [{"path": "assets/screen.png"}]}
+            attempts = []
+
+            def run(command, **kwargs):
+                attempts.append(command)
+                failed = len(attempts) == 1
+                return subprocess.CompletedProcess(
+                    command, 1 if failed else 0, "", "HTTP 503 transient" if failed else ""
+                )
+
+            delays = []
+            with patch.object(fetch, "ROOT", root), \
+                 patch.object(fetch, "ASSETS_DIR", assets), \
+                 patch.dict(fetch.os.environ, {"CATALOG_R2_UPLOAD": "1"}), \
+                 patch.object(fetch.subprocess, "run", side_effect=run):
+                fetch.upload_new_assets(data, sleep=delays.append)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(delays, [1])
+
+    def test_permanent_upload_failure_reports_sanitized_stderr_after_three_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "screen.png").write_bytes(b"asset")
+            data = {"apps": [], "screens": [{"path": "assets/screen.png"}]}
+            secret = "cf_supersecrettoken0123456789abcdef"
+            stderr = (
+                "Authorization: Bearer bearer-secret-abc\n"
+                f"CLOUDFLARE_API_TOKEN={secret}\n"
+                + "diagnostic detail " * 80
+            )
+            sanitized = fetch.sanitize_upload_stderr(stderr)
+            self.assertIn("[REDACTED]", sanitized)
+            self.assertNotIn(secret, sanitized)
+            self.assertNotIn("bearer-secret-abc", sanitized)
+            self.assertLessEqual(len(sanitized), fetch.R2_UPLOAD_STDERR_LIMIT)
+            attempts = []
+
+            def run(command, **kwargs):
+                attempts.append(command)
+                return subprocess.CompletedProcess(command, 42, "", stderr)
+
+            delays = []
+            with patch.object(fetch, "ROOT", root), \
+                 patch.object(fetch, "ASSETS_DIR", assets), \
+                 patch.dict(fetch.os.environ, {"CATALOG_R2_UPLOAD": "1"}), \
+                 patch.object(fetch.subprocess, "run", side_effect=run):
+                with self.assertRaises(RuntimeError) as caught:
+                    fetch.upload_new_assets(data, sleep=delays.append)
+            message = str(caught.exception)
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(delays, [1, 2])
+            self.assertIn("returncode=42", message)
+            self.assertIn("diagnostic detail", message)
+            self.assertIn("[REDACTED]", message)
+            self.assertNotIn(secret, message)
+            self.assertNotIn("bearer-secret-abc", message)
+            self.assertLessEqual(len(message), 320)
+
+    def test_upload_prefers_local_wrangler_binary_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "screen.png").write_bytes(b"asset")
+            binary = root / "node_modules" / ".bin" / "wrangler"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n")
+            data = {"apps": [], "screens": [{"path": "assets/screen.png"}]}
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append((command, kwargs))
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.object(fetch, "ROOT", root), \
+                 patch.object(fetch, "ASSETS_DIR", assets), \
+                 patch.dict(fetch.os.environ, {"CATALOG_R2_UPLOAD": "1"}), \
+                 patch.object(fetch.subprocess, "run", side_effect=run):
+                fetch.upload_new_assets(data)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0][0], str(binary))
+            self.assertEqual(calls[0][0][1:5], [
+                "r2", "object", "put", "open-app-catalog-assets/assets/screen.png"
+            ])
+            self.assertEqual(calls[0][1]["cwd"], root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "screen.png").write_bytes(b"asset")
+            data = {"apps": [], "screens": [{"path": "assets/screen.png"}]}
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.object(fetch, "ROOT", root), \
+                 patch.object(fetch, "ASSETS_DIR", assets), \
+                 patch.dict(fetch.os.environ, {"CATALOG_R2_UPLOAD": "1"}), \
+                 patch.object(fetch.subprocess, "run", side_effect=run):
+                fetch.upload_new_assets(data)
+            self.assertEqual(calls[0][:2], ["npx", "wrangler"])
 
 
 if __name__ == "__main__":
